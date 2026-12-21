@@ -109,23 +109,31 @@
     rec.interimResults = true;
     rec.continuous = false;
     rec.maxAlternatives = 1;
-    var finalText = '', current = rec;
-    rec.onstart = function () { setOn(true); send({ type: 'voice:listening' }); };
+    var lastText = '', current = rec, gotAudio = false, gotResult = false, failed = false;
+    // Temporary step-by-step status, so a failed try shows where it stopped.
+    rec.onstart = function () { setOn(true); say('Listening\u2026 speak now.'); send({ type: 'voice:listening' }); };
+    rec.onaudiostart = function () { gotAudio = true; };
     rec.onresult = function (e) {
-      var interim = '';
-      for (var i = e.resultIndex; i < e.results.length; i++) {
-        var t = e.results[i][0].transcript;
-        if (e.results[i].isFinal) finalText += t; else interim += t;
-      }
-      send({ type: 'voice:interim', text: (finalText + interim).trim() });
+      // Rebuild from all results each time: Safari doesn't always mark results final.
+      var text = '';
+      for (var i = 0; i < e.results.length; i++) text += e.results[i][0].transcript;
+      text = text.trim();
+      if (!text) return;
+      gotResult = true; lastText = text;
+      say('Heard: \u201c' + text + '\u201d');
+      send({ type: 'voice:interim', text: text });
     };
     rec.onerror = function (e) {
       var err = e.error || 'unknown';
+      failed = true;
       if (err !== 'aborted') say(MESSAGES[err] || ('Voice input failed (' + err + ').'));
       send({ type: 'voice:error', error: err });
     };
     rec.onend = function () {
-      if (finalText.trim()) send({ type: 'voice:final', text: finalText.trim() });
+      if (lastText) send({ type: 'voice:final', text: lastText });
+      else if (!failed) say(gotAudio
+        ? 'The mic picked up sound, but speech recognition returned no text.'
+        : 'Speech recognition stopped without hearing any sound from the mic.');
       send({ type: 'voice:end' });
       if (rec === current) rec = null;
       setOn(false);
