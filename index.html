@@ -29,14 +29,40 @@
 <body>
 <iframe src="https://script.google.com/macros/s/AKfycbwCToU3SR1-1M3aFMdgMEUrO4z6_Xan7zOGUyEJDhXv_ot-0ZxTHJtW48wzwvpg17hPiQ/exec"
         title="Niri's Winery" allow="clipboard-write"></iframe>
+<button id="wv-mic" type="button" aria-label="Speak to the sommelier" hidden>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/></svg>
+</button>
+<div id="wv-toast" role="status" hidden></div>
+<style>
+  #wv-mic {
+    position: fixed; z-index: 10; padding: 0; margin: 0; border: 0; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center; cursor: pointer;
+    background: rgba(120, 30, 45, 0.12); color: #781E2D;
+    -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+  }
+  #wv-mic[hidden] { display: none; }
+  #wv-mic svg { width: 55%; height: 55%; max-width: 22px; max-height: 22px; }
+  #wv-mic.on { background: #781E2D; color: #fff; animation: wv-pulse 1.2s ease-in-out infinite; }
+  @keyframes wv-pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(120,30,45,.45); } 50% { box-shadow: 0 0 0 8px rgba(120,30,45,0); } }
+  #wv-mic.dark { background: rgba(255,255,255,.10); color: #E9C9A8; }
+  #wv-mic.dark.on { background: #E9C9A8; color: #17120E; }
+  #wv-toast {
+    position: fixed; z-index: 11; left: 16px; right: 16px; top: calc(env(safe-area-inset-top, 0px) + 12px);
+    padding: 10px 14px; border-radius: 12px; font: 14px/1.35 -apple-system, system-ui, sans-serif;
+    background: #2A211A; color: #F7F3EC; box-shadow: 0 6px 24px rgba(0,0,0,.3);
+  }
+  #wv-toast[hidden] { display: none; }
+</style>
 <script>
 /*
- * Voice input bridge.
- * The app runs inside Google's Apps Script frames, which get no microphone
- * access. This top-level page does, so the app asks us to listen and we send
- * the recognised text back.
+ * Voice input for the sommelier.
+ * The app runs inside Google's Apps Script frames. On iPhone a microphone
+ * request from inside those frames fails, so the mic button itself lives on
+ * this top-level page. The app tells us where its mic slot is; we draw our
+ * button exactly there, listen when it is tapped, and send the text back.
  *
- * App -> here:  { source: 'winery-app', type: 'voice:ping' | 'voice:start' | 'voice:stop', lang? }
+ * App -> here:  { source: 'winery-app', type: 'voice:slot', rect: {x,y,w,h} | null, dark? }
+ *               { source: 'winery-app', type: 'voice:ping' }
  * Here -> app:  { source: 'winery-voice', type: 'voice:ready', supported }
  *               { source: 'winery-voice', type: 'voice:listening' }
  *               { source: 'winery-voice', type: 'voice:interim', text }
@@ -47,8 +73,20 @@
 (function () {
   var Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   var APP_ORIGIN = /^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/;
-  var rec = null;
-  var client = null; // { win, origin } of the frame that asked
+  var LANG = 'nl-NL';
+  var frame = document.querySelector('iframe');
+  var btn = document.getElementById('wv-mic');
+  var toast = document.getElementById('wv-toast');
+  var rec = null, client = null, toastTimer = null;
+
+  var MESSAGES = {
+    'not-allowed': 'The microphone or speech recognition is blocked. On iPhone: Settings > Apps > Safari > Microphone, and Settings > Privacy > Speech Recognition. The keyboard mic works in the meantime.',
+    'service-not-allowed': 'Speech recognition is not available here. On iPhone, check that Siri & Dictation is on (Settings > Siri). The keyboard mic works in the meantime.',
+    'audio-capture': 'No microphone found.',
+    'network': 'Speech recognition needs an internet connection.',
+    'no-speech': 'I didn\u2019t hear anything. Tap the mic and speak.',
+    'start-failed': 'Couldn\u2019t start listening. Tap the mic again.'
+  };
 
   function send(msg) {
     if (!client) return;
@@ -56,21 +94,23 @@
     try { client.win.postMessage(msg, client.origin); } catch (e) {}
   }
 
-  function stop() {
-    if (rec) { try { rec.stop(); } catch (e) {} }
+  function say(text) {
+    toast.textContent = text; toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.hidden = true; }, 6000);
   }
 
-  function start(lang) {
-    if (!Recognition) { send({ type: 'voice:error', error: 'not-supported' }); return; }
+  function setOn(on) { btn.classList.toggle('on', on); btn.setAttribute('aria-label', on ? 'Stop listening' : 'Speak to the sommelier'); }
+
+  function start() {
     if (rec) { try { rec.abort(); } catch (e) {} }
     rec = new Recognition();
-    rec.lang = lang || 'nl-NL';
+    rec.lang = LANG;
     rec.interimResults = true;
     rec.continuous = false;
     rec.maxAlternatives = 1;
-
-    var finalText = '';
-    rec.onstart = function () { send({ type: 'voice:listening' }); };
+    var finalText = '', current = rec;
+    rec.onstart = function () { setOn(true); send({ type: 'voice:listening' }); };
     rec.onresult = function (e) {
       var interim = '';
       for (var i = e.resultIndex; i < e.results.length; i++) {
@@ -79,14 +119,35 @@
       }
       send({ type: 'voice:interim', text: (finalText + interim).trim() });
     };
-    rec.onerror = function (e) { send({ type: 'voice:error', error: e.error || 'unknown' }); };
+    rec.onerror = function (e) {
+      var err = e.error || 'unknown';
+      if (err !== 'aborted') say(MESSAGES[err] || ('Voice input failed (' + err + ').'));
+      send({ type: 'voice:error', error: err });
+    };
     rec.onend = function () {
       if (finalText.trim()) send({ type: 'voice:final', text: finalText.trim() });
       send({ type: 'voice:end' });
-      rec = null;
+      if (rec === current) rec = null;
+      setOn(false);
     };
     try { rec.start(); }
-    catch (e) { send({ type: 'voice:error', error: 'start-failed' }); rec = null; }
+    catch (e) { say(MESSAGES['start-failed']); send({ type: 'voice:error', error: 'start-failed' }); rec = null; setOn(false); }
+  }
+
+  btn.addEventListener('click', function () {
+    if (rec) { try { rec.stop(); } catch (e) {} return; }
+    start();   // called straight from the tap, which iPhone requires
+  });
+
+  function place(r, dark) {
+    if (!Recognition || !r || r.w < 4 || r.h < 4) { btn.hidden = true; return; }
+    var f = frame.getBoundingClientRect();
+    btn.style.left = (f.left + r.x) + 'px';
+    btn.style.top = (f.top + r.y) + 'px';
+    btn.style.width = r.w + 'px';
+    btn.style.height = r.h + 'px';
+    btn.classList.toggle('dark', !!dark);
+    btn.hidden = false;
   }
 
   window.addEventListener('message', function (e) {
@@ -94,8 +155,9 @@
     if (!d || d.source !== 'winery-app' || !APP_ORIGIN.test(e.origin) || !e.source) return;
     client = { win: e.source, origin: e.origin };
     if (d.type === 'voice:ping') send({ type: 'voice:ready', supported: !!Recognition });
-    else if (d.type === 'voice:start') start(d.lang);
-    else if (d.type === 'voice:stop') stop();
+    else if (d.type === 'voice:slot') place(d.rect, d.dark);
+    else if (d.type === 'voice:start') { if (Recognition && !rec) start(); }   // older app versions
+    else if (d.type === 'voice:stop') { if (rec) { try { rec.stop(); } catch (x) {} } }
   });
 })();
 </script>
