@@ -29,5 +29,75 @@
 <body>
 <iframe src="https://script.google.com/macros/s/AKfycbwCToU3SR1-1M3aFMdgMEUrO4z6_Xan7zOGUyEJDhXv_ot-0ZxTHJtW48wzwvpg17hPiQ/exec"
         title="Niri's Winery" allow="clipboard-write"></iframe>
+<script>
+/*
+ * Voice input bridge.
+ * The app runs inside Google's Apps Script frames, which get no microphone
+ * access. This top-level page does, so the app asks us to listen and we send
+ * the recognised text back.
+ *
+ * App -> here:  { source: 'winery-app', type: 'voice:ping' | 'voice:start' | 'voice:stop', lang? }
+ * Here -> app:  { source: 'winery-voice', type: 'voice:ready', supported }
+ *               { source: 'winery-voice', type: 'voice:listening' }
+ *               { source: 'winery-voice', type: 'voice:interim', text }
+ *               { source: 'winery-voice', type: 'voice:final', text }
+ *               { source: 'winery-voice', type: 'voice:error', error }
+ *               { source: 'winery-voice', type: 'voice:end' }
+ */
+(function () {
+  var Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var APP_ORIGIN = /^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/;
+  var rec = null;
+  var client = null; // { win, origin } of the frame that asked
+
+  function send(msg) {
+    if (!client) return;
+    msg.source = 'winery-voice';
+    try { client.win.postMessage(msg, client.origin); } catch (e) {}
+  }
+
+  function stop() {
+    if (rec) { try { rec.stop(); } catch (e) {} }
+  }
+
+  function start(lang) {
+    if (!Recognition) { send({ type: 'voice:error', error: 'not-supported' }); return; }
+    if (rec) { try { rec.abort(); } catch (e) {} }
+    rec = new Recognition();
+    rec.lang = lang || 'nl-NL';
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.maxAlternatives = 1;
+
+    var finalText = '';
+    rec.onstart = function () { send({ type: 'voice:listening' }); };
+    rec.onresult = function (e) {
+      var interim = '';
+      for (var i = e.resultIndex; i < e.results.length; i++) {
+        var t = e.results[i][0].transcript;
+        if (e.results[i].isFinal) finalText += t; else interim += t;
+      }
+      send({ type: 'voice:interim', text: (finalText + interim).trim() });
+    };
+    rec.onerror = function (e) { send({ type: 'voice:error', error: e.error || 'unknown' }); };
+    rec.onend = function () {
+      if (finalText.trim()) send({ type: 'voice:final', text: finalText.trim() });
+      send({ type: 'voice:end' });
+      rec = null;
+    };
+    try { rec.start(); }
+    catch (e) { send({ type: 'voice:error', error: 'start-failed' }); rec = null; }
+  }
+
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (!d || d.source !== 'winery-app' || !APP_ORIGIN.test(e.origin) || !e.source) return;
+    client = { win: e.source, origin: e.origin };
+    if (d.type === 'voice:ping') send({ type: 'voice:ready', supported: !!Recognition });
+    else if (d.type === 'voice:start') start(d.lang);
+    else if (d.type === 'voice:stop') stop();
+  });
+})();
+</script>
 </body>
 </html>
