@@ -62,13 +62,20 @@
  * button exactly there, listen when it is tapped, and send the text back.
  *
  * App -> here:  { source: 'winery-app', type: 'voice:slot', rect: {x,y,w,h} | null, dark? }
- *               { source: 'winery-app', type: 'voice:ping' }
+ *               { source: 'winery-app', type: 'voice:ping', mode?: 'hosted' }
+ *
+ * mode 'hosted': instead of the browser's speech recognition we record a
+ * short clip and hand it to the app as { type: 'voice:audio', b64, mime };
+ * the app sends it to its server, which calls a transcription model.
+ * The app then reports back with voice:done (or voice:failed, error).
  * Here -> app:  { source: 'winery-voice', type: 'voice:ready', supported }
  *               { source: 'winery-voice', type: 'voice:listening' }
  *               { source: 'winery-voice', type: 'voice:interim', text }
  *               { source: 'winery-voice', type: 'voice:final', text }
  *               { source: 'winery-voice', type: 'voice:error', error }
  *               { source: 'winery-voice', type: 'voice:end' }
+ *               { source: 'winery-voice', type: 'voice:transcribing' }
+ *               { source: 'winery-voice', type: 'voice:audio', b64, mime }
  */
 (function () {
   var Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -78,6 +85,9 @@
   var btn = document.getElementById('wv-mic');
   var toast = document.getElementById('wv-toast');
   var rec = null, client = null, toastTimer = null;
+  var mode = 'browser';          // 'hosted' when the app says it can transcribe
+  var recorder = null, busy = false;
+  var canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
 
   var MESSAGES = {
     'not-allowed': 'The microphone or speech recognition is blocked. On iPhone: Settings > Apps > Safari > Microphone, and Settings > Privacy > Speech Recognition. The keyboard mic works in the meantime.',
@@ -134,13 +144,80 @@
     catch (e) { say(MESSAGES['start-failed']); send({ type: 'voice:error', error: 'start-failed' }); rec = null; setOn(false); }
   }
 
+  // Hosted mode: record a clip, stop on tap, after ~1.6 s of silence, or after 30 s.
+  function pickMime() {
+    var types = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+    for (var i = 0; i < types.length; i++) if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(types[i])) return types[i];
+    return '';
+  }
+
+  function record() {
+    busy = true;
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      var mime = pickMime();
+      var chunks = [], stopTimer = null, ctx = null, raf = null;
+      recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      recorder.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+      recorder.onstop = function () {
+        clearTimeout(stopTimer); if (raf) cancelAnimationFrame(raf);
+        if (ctx) { try { ctx.close(); } catch (e) {} }
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        recorder = null; setOn(false);
+        var type = (chunks[0] && chunks[0].type) || mime || 'audio/mp4';
+        var blob = new Blob(chunks, { type: type });
+        if (blob.size < 2000) { busy = false; send({ type: 'voice:end' }); say(MESSAGES['no-speech']); return; }
+        send({ type: 'voice:transcribing' });
+        var fr = new FileReader();
+        fr.onload = function () { send({ type: 'voice:audio', b64: String(fr.result).split(',')[1], mime: type.split(';')[0] }); };
+        fr.onerror = function () { busy = false; send({ type: 'voice:end' }); say('Couldn\u2019t read the recording. Try again.'); };
+        fr.readAsDataURL(blob);
+      };
+      recorder.start();
+      setOn(true);
+      send({ type: 'voice:listening' });
+      stopTimer = setTimeout(stopRecording, 30000);
+
+      // Stop by itself after a pause, once something was said.
+      try {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        ctx = new AC();
+        var src = ctx.createMediaStreamSource(stream), an = ctx.createAnalyser();
+        an.fftSize = 1024; src.connect(an);
+        var buf = new Uint8Array(an.fftSize), spoke = false, quietSince = 0, t0 = Date.now();
+        (function watch() {
+          an.getByteTimeDomainData(buf);
+          var sum = 0; for (var i = 0; i < buf.length; i++) { var v = (buf[i] - 128) / 128; sum += v * v; }
+          var loud = Math.sqrt(sum / buf.length) > 0.04, now = Date.now();
+          if (loud) { spoke = true; quietSince = 0; }
+          else if (spoke) { quietSince = quietSince || now; if (now - quietSince > 1600) { stopRecording(); return; } }
+          else if (now - t0 > 8000) { stopRecording(); return; }
+          raf = requestAnimationFrame(watch);
+        })();
+      } catch (e) { /* no silence detection: tap to stop */ }
+    }).catch(function (err) {
+      busy = false; setOn(false);
+      var name = err && err.name;
+      say(name === 'NotAllowedError' ? MESSAGES['not-allowed'] : name === 'NotFoundError' ? MESSAGES['audio-capture'] : 'Couldn\u2019t use the microphone (' + (name || 'error') + ').');
+      send({ type: 'voice:error', error: name || 'mic' });
+    });
+  }
+
+  function stopRecording() { if (recorder && recorder.state !== 'inactive') { try { recorder.stop(); } catch (e) {} } }
+
   btn.addEventListener('click', function () {
+    if (mode === 'hosted') {
+      if (recorder) { stopRecording(); return; }
+      if (busy) return;               // still transcribing the last one
+      record();                       // called straight from the tap, which iPhone requires
+      return;
+    }
     if (rec) { try { rec.stop(); } catch (e) {} return; }
-    start();   // called straight from the tap, which iPhone requires
+    start();
   });
 
   function place(r, dark) {
-    if (!Recognition || !r || r.w < 4 || r.h < 4) { btn.hidden = true; return; }
+    var ok = mode === 'hosted' ? canRecord : !!Recognition;
+    if (!ok || !r || r.w < 4 || r.h < 4) { btn.hidden = true; return; }
     var f = frame.getBoundingClientRect();
     btn.style.left = (f.left + r.x) + 'px';
     btn.style.top = (f.top + r.y) + 'px';
@@ -154,7 +231,12 @@
     var d = e.data;
     if (!d || d.source !== 'winery-app' || !APP_ORIGIN.test(e.origin) || !e.source) return;
     client = { win: e.source, origin: e.origin };
-    if (d.type === 'voice:ping') send({ type: 'voice:ready', supported: !!Recognition });
+    if (d.type === 'voice:ping') {
+      mode = d.mode === 'hosted' ? 'hosted' : 'browser';
+      send({ type: 'voice:ready', supported: mode === 'hosted' ? canRecord : !!Recognition });
+    }
+    else if (d.type === 'voice:done') { busy = false; }
+    else if (d.type === 'voice:failed') { busy = false; say('Transcription failed' + (d.error ? ': ' + d.error : '') + '. Try again, or use the keyboard mic.'); }
     else if (d.type === 'voice:slot') place(d.rect, d.dark);
     else if (d.type === 'voice:start') { if (Recognition && !rec) start(); }   // older app versions
     else if (d.type === 'voice:stop') { if (rec) { try { rec.stop(); } catch (x) {} } }
